@@ -1,0 +1,211 @@
+name: Release
+
+# Publishes a GitHub Release whenever a SemVer tag is pushed.
+#
+# The release attaches a zipped copy of the committed XCFramework plus its
+# SHA-256 checksum. Everything runs on a GitHub-hosted macOS runner because
+# `ditto`, `lipo`, and the Swift toolchain are macOS-only; no Linux runner is
+# involved. macOS runners are available for public repos at no cost, and for
+# private repos they draw on the plan's included minutes at the macOS rate.
+
+on:
+  push:
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish ${{ github.ref_name }}
+    # Pin this to a specific image (e.g. macos-15) if you want reproducible
+    # release builds; `macos-latest` tracks GitHub's current default.
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          swift --version
+          xcodebuild -version
+
+      - name: Validate tag and bundled XCFramework
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+
+          if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$ ]]; then
+            echo "error: '$TAG' is not a SemVer tag" >&2
+            exit 1
+          fi
+
+          # The manifest uses a path-based binaryTarget, so the artifact must be
+          # present in the tagged commit or consumers cannot resolve the package.
+          INFO="Frameworks/MDB.xcframework/Info.plist"
+          LIB="Frameworks/MDB.xcframework/macos-arm64_x86_64/libMDB.a"
+          test -f "$INFO" || { echo "error: missing $INFO" >&2; exit 1; }
+          test -f "$LIB"  || { echo "error: missing $LIB" >&2; exit 1; }
+
+          lipo -info "$LIB"
+          lipo -info "$LIB" | grep -q 'x86_64' \
+            || { echo "error: XCFramework is missing the x86_64 slice" >&2; exit 1; }
+          lipo -info "$LIB" | grep -q 'arm64' \
+            || { echo "error: XCFramework is missing the arm64 slice" >&2; exit 1; }
+
+      - name: Build (release)
+        run: swift build -c release
+
+      - name: Test
+        run: swift test
+
+      - name: Smoke-test a path dependency
+        run: |
+          set -euo pipefail
+          SCRATCH="$(mktemp -d)"
+          mkdir -p "$SCRATCH/Sources/Consumer"
+          cat > "$SCRATCH/Package.swift" <<EOF
+          // swift-tools-version: 6.0
+          import PackageDescription
+
+          let package = Package(
+              name: "Consumer",
+              platforms: [.macOS(.v13)],
+              dependencies: [.package(path: "${GITHUB_WORKSPACE}")],
+              targets: [
+                  .executableTarget(name: "Consumer", dependencies: ["SwiftMDB"])
+              ]
+          )
+          EOF
+          printf 'import SwiftMDB\nprint("SwiftMDB imported OK")\n' \
+            > "$SCRATCH/Sources/Consumer/main.swift"
+          swift build --package-path "$SCRATCH"
+
+      - name: Package the XCFramework
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # ditto preserves symlinks and extended attributes; plain `zip` can
+          # corrupt an .xcframework bundle.
+          ditto -c -k --sequesterRsrc --keepParent \
+            Frameworks/MDB.xcframework dist/MDB.xcframework.zip
+
+          CHECKSUM="$(swift package compute-checksum dist/MDB.xcframework.zip)"
+          echo "CHECKSUM=$CHECKSUM" >> "$GITHUB_ENV"
+          printf '%s  MDB.xcframework.zip\n' "$CHECKSUM" \
+            > dist/MDB.xcframework.zip.sha256
+
+          {
+            echo "### XCFramework checksum"
+            echo '```'
+            echo "$CHECKSUM"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          REPO="${GITHUB_REPOSITORY}"
+          SWIFT_VERSION="$(swift --version 2>&1 | head -n1)"
+          XCODE_VERSION="$(xcodebuild -version | head -n1)"
+
+          if [ -n "$PREV" ]; then
+            CHANGES="$(git log --pretty=format:'- %s (%h)' "${PREV}..${TAG}")"
+            COMPARE="**Full changelog:** https://github.com/${REPO}/compare/${PREV}...${TAG}"
+          else
+            CHANGES="$(git log --pretty=format:'- %s (%h)' "${TAG}")"
+            COMPARE=""
+          fi
+
+          cat > release-notes.md <<EOF
+          ## Swift Package Manager
+
+          \`\`\`swift
+          dependencies: [
+              .package(url: "https://github.com/${REPO}.git", from: "${TAG#v}")
+          ]
+          \`\`\`
+
+          ## Artifacts
+
+          | Asset | Contents |
+          | --- | --- |
+          | \`MDB.xcframework.zip\` | Universal \`macos-arm64_x86_64\` static library |
+          | \`MDB.xcframework.zip.sha256\` | SHA-256 checksum |
+
+          To consume the binary directly instead of the bundled path target:
+
+          \`\`\`swift
+          .binaryTarget(
+              name: "MDB",
+              url: "https://github.com/${REPO}/releases/download/${TAG}/MDB.xcframework.zip",
+              checksum: "${CHECKSUM}"
+          )
+          \`\`\`
+
+          ## Build provenance
+
+          - Tag: \`${TAG}\` (\`${GITHUB_SHA:0:7}\`)
+          - Runner: \`${ImageOS:-macos}\` / \`${ImageVersion:-unknown}\`
+          - ${SWIFT_VERSION}
+          - ${XCODE_VERSION}
+
+          ## Changes
+
+          ${CHANGES}
+
+          ${COMPARE}
+          EOF
+          echo "file=release-notes.md" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ARGS=(dist/MDB.xcframework.zip dist/MDB.xcframework.zip.sha256)
+
+          # Keep empty-string form (not an array) so this works under the
+          # bash 3.2 that ships on macOS runners with `set -u`.
+          PRERELEASE=""
+          case "$TAG" in
+            *-*) PRERELEASE="--prerelease" ;;
+          esac
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Re-run on an existing release (e.g. after moving a tag).
+            gh release upload "$TAG" "${ARGS[@]}" --clobber
+            gh release edit "$TAG" \
+              --title "SwiftMDB ${TAG}" \
+              --notes-file "${{ steps.notes.outputs.file }}" \
+              $PRERELEASE
+          else
+            gh release create "$TAG" "${ARGS[@]}" \
+              --verify-tag \
+              --title "SwiftMDB ${TAG}" \
+              --notes-file "${{ steps.notes.outputs.file }}" \
+              $PRERELEASE
+          fi
+
+      - name: Summarize
+        run: |
+          {
+            echo "### Released \`${GITHUB_REF_NAME}\`"
+            echo ""
+            echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          } >> "$GITHUB_STEP_SUMMARY"
