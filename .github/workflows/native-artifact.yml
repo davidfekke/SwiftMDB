@@ -76,7 +76,7 @@ jobs:
           printf '%s  MDB.xcframework.zip\n' "$CHECKSUM" \
             > dist/MDB.xcframework.zip.sha256
           echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
-          unzip -l dist/MDB.xcframework.zip | head -n5
+          unzip -l dist/MDB.xcframework.zip | sed -n '1,5p'
           {
             echo "### XCFramework checksum"
             echo ""

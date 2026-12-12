@@ -102,7 +102,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/mdb"
           unzip -q "$RUNNER_TEMP/MDB.xcframework.zip" -d "$RUNNER_TEMP/mdb"
-          LIB="$(find "$RUNNER_TEMP/mdb" -name libMDB.a | head -n1)"
+          LIB="$(find "$RUNNER_TEMP/mdb" -name libMDB.a | sed -n 1p)"
           test -n "$LIB" || { echo "error: archive has no libMDB.a" >&2; exit 1; }
 
           lipo -info "$LIB"
@@ -158,8 +158,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
           REPO="${GITHUB_REPOSITORY}"
-          SWIFT_VERSION="$(swift --version 2>&1 | head -n1)"
-          XCODE_VERSION="$(xcodebuild -version | head -n1)"
+          # `sed -n 1p` rather than `head`: macOS 26 xcodebuild aborts with a
+          # broken-pipe NSException when its stdout closes early (exit 134).
+          SWIFT_VERSION="$(swift --version 2>&1 | sed -n 1p)"
+          XCODE_VERSION="$(xcodebuild -version 2>&1 | sed -n 1p)"
 
           if [ -n "$PREV" ]; then
             CHANGES="$(git log --pretty=format:'- %s (%h)' "${PREV}..${TAG}")"
