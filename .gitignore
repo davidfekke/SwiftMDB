@@ -4,3 +4,4 @@ Tests/Fixtures/*.mdb
 .DS_Store
 dist/
 release-notes.md
+Frameworks/

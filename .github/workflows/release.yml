@@ -2,11 +2,14 @@ name: Release
 
 # Publishes a GitHub Release whenever a SemVer tag is pushed.
 #
-# The release attaches a zipped copy of the committed XCFramework plus its
-# SHA-256 checksum. Everything runs on a GitHub-hosted macOS runner because
-# `ditto`, `lipo`, and the Swift toolchain are macOS-only; no Linux runner is
-# involved. macOS runners are available for public repos at no cost, and for
-# private repos they draw on the plan's included minutes at the macOS rate.
+# The native binary is *not* in the repository. Package.swift pins an
+# `.binaryTarget(url:checksum:)` pointing at a release asset, so this workflow's
+# most important job is proving that the tag's manifest actually resolves: the
+# asset exists and its SHA-256 matches the checksum in Package.swift. A mismatch
+# would break every consumer, so it fails the release.
+#
+# To rebuild the binary itself, run the "Native Artifact" workflow; it uploads a
+# new MDB.xcframework.zip whose checksum you then paste into Package.swift.
 
 on:
   push:
@@ -23,11 +26,11 @@ concurrency:
 
 jobs:
   release:
-    name: Build and publish ${{ github.ref_name }}
+    name: Verify and publish ${{ github.ref_name }}
     # Pin this to a specific image (e.g. macos-15) if you want reproducible
-    # release builds; `macos-latest` tracks GitHub's current default.
+    # verification; `macos-latest` tracks GitHub's current default.
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Check out the tagged commit
@@ -41,36 +44,84 @@ jobs:
           swift --version
           xcodebuild -version
 
-      - name: Validate tag and bundled XCFramework
+      - name: Validate tag
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-
           if [[ ! "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+].*)?$ ]]; then
             echo "error: '$TAG' is not a SemVer tag" >&2
             exit 1
           fi
 
-          # The manifest uses a path-based binaryTarget, so the artifact must be
-          # present in the tagged commit or consumers cannot resolve the package.
-          INFO="Frameworks/MDB.xcframework/Info.plist"
-          LIB="Frameworks/MDB.xcframework/macos-arm64_x86_64/libMDB.a"
-          test -f "$INFO" || { echo "error: missing $INFO" >&2; exit 1; }
-          test -f "$LIB"  || { echo "error: missing $LIB" >&2; exit 1; }
+      - name: Verify the pinned binary target
+        run: |
+          set -euo pipefail
+          swift package dump-package > "$RUNNER_TEMP/package.json"
+          read -r BINARY_URL BINARY_CHECKSUM < <(
+            python3 - "$RUNNER_TEMP/package.json" <<'PY'
+          import json, sys
+          pkg = json.load(open(sys.argv[1]))
+          bins = [t for t in pkg["targets"] if t.get("type") == "binary"]
+          if len(bins) != 1:
+              sys.exit("expected exactly one binary target, found %d" % len(bins))
+          target = bins[0]
+          if "url" not in target:
+              sys.exit("binary target %r uses a path; ship it as url + checksum"
+                       % target["name"])
+          print(target["url"], target["checksum"])
+          PY
+          )
+          echo "binary URL: $BINARY_URL"
+          echo "declared checksum: $BINARY_CHECKSUM"
+
+          case "$BINARY_URL" in
+            https://*) ;;
+            *) echo "error: binary target URL must be https" >&2; exit 1 ;;
+          esac
+          if ! printf '%s' "$BINARY_CHECKSUM" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "error: checksum is not 64 lowercase hex characters" >&2
+            exit 1
+          fi
+
+          # Deleting a release that older manifests point at breaks those
+          # versions, so report a missing asset clearly.
+          if ! curl -fsSL --retry 3 -o "$RUNNER_TEMP/MDB.xcframework.zip" "$BINARY_URL"; then
+            echo "error: cannot download $BINARY_URL" >&2
+            echo "Do not delete releases referenced by Package.swift." >&2
+            exit 1
+          fi
+
+          ACTUAL="$(swift package compute-checksum "$RUNNER_TEMP/MDB.xcframework.zip")"
+          if [ "$ACTUAL" != "$BINARY_CHECKSUM" ]; then
+            echo "error: checksum mismatch for $BINARY_URL" >&2
+            echo "  declared: $BINARY_CHECKSUM" >&2
+            echo "  actual:   $ACTUAL" >&2
+            echo "Update .binaryTarget(url:checksum:) in Package.swift." >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/mdb"
+          unzip -q "$RUNNER_TEMP/MDB.xcframework.zip" -d "$RUNNER_TEMP/mdb"
+          LIB="$(find "$RUNNER_TEMP/mdb" -name libMDB.a | head -n1)"
+          test -n "$LIB" || { echo "error: archive has no libMDB.a" >&2; exit 1; }
 
           lipo -info "$LIB"
           lipo -info "$LIB" | grep -q 'x86_64' \
-            || { echo "error: XCFramework is missing the x86_64 slice" >&2; exit 1; }
+            || { echo "error: archive is missing the x86_64 slice" >&2; exit 1; }
           lipo -info "$LIB" | grep -q 'arm64' \
-            || { echo "error: XCFramework is missing the arm64 slice" >&2; exit 1; }
+            || { echo "error: archive is missing the arm64 slice" >&2; exit 1; }
 
-          # Regression guard: pipe2() is macOS 27+ only, but GLib's detection
-          # can pick it up and leave an undefined _pipe2, which breaks linking
-          # on older SDKs and dyld on macOS 13-26.
+          # pipe2() is macOS 27+ only; GLib's detection can pick it up by
+          # accident, which breaks linking on older SDKs and dyld on macOS 13-26.
           if nm -u "$LIB" 2>/dev/null | grep -qw '_pipe2'; then
             echo "error: archive references pipe2 (macOS 27+ only)" >&2
             exit 1
           fi
+
+          {
+            echo "BINARY_URL=$BINARY_URL"
+            echo "BINARY_CHECKSUM=$BINARY_CHECKSUM"
+          } >> "$GITHUB_ENV"
 
       - name: Build (release)
         run: swift build -c release
@@ -100,27 +151,6 @@ jobs:
             > "$SCRATCH/Sources/Consumer/main.swift"
           swift build --package-path "$SCRATCH"
 
-      - name: Package the XCFramework
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          # ditto preserves symlinks and extended attributes; plain `zip` can
-          # corrupt an .xcframework bundle.
-          ditto -c -k --sequesterRsrc --keepParent \
-            Frameworks/MDB.xcframework dist/MDB.xcframework.zip
-
-          CHECKSUM="$(swift package compute-checksum dist/MDB.xcframework.zip)"
-          echo "CHECKSUM=$CHECKSUM" >> "$GITHUB_ENV"
-          printf '%s  MDB.xcframework.zip\n' "$CHECKSUM" \
-            > dist/MDB.xcframework.zip.sha256
-
-          {
-            echo "### XCFramework checksum"
-            echo '```'
-            echo "$CHECKSUM"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Write release notes
         id: notes
         run: |
@@ -148,22 +178,18 @@ jobs:
           ]
           \`\`\`
 
-          ## Artifacts
+          ## Native binary
 
-          | Asset | Contents |
-          | --- | --- |
-          | \`MDB.xcframework.zip\` | Universal \`macos-arm64_x86_64\` static library |
-          | \`MDB.xcframework.zip.sha256\` | SHA-256 checksum |
+          SwiftMDB does not embed the C library in the repository. \`Package.swift\`
+          downloads this artifact and verifies it:
 
-          To consume the binary directly instead of the bundled path target:
+          - URL: ${BINARY_URL}
+          - SHA-256: \`${BINARY_CHECKSUM}\`
 
-          \`\`\`swift
-          .binaryTarget(
-              name: "MDB",
-              url: "https://github.com/${REPO}/releases/download/${TAG}/MDB.xcframework.zip",
-              checksum: "${CHECKSUM}"
-          )
-          \`\`\`
+          The archive is a universal \`macos-arm64_x86_64\` XCFramework with a
+          macOS 13 deployment target. If the native sources did not change, this
+          release reuses an existing artifact; that is expected. Do not delete
+          releases that older manifests reference.
 
           ## Build provenance
 
@@ -186,7 +212,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          ARGS=(dist/MDB.xcframework.zip dist/MDB.xcframework.zip.sha256)
 
           # Keep empty-string form (not an array) so this works under the
           # bash 3.2 that ships on macOS runners with `set -u`.
@@ -196,14 +221,12 @@ jobs:
           esac
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            # Re-run on an existing release (e.g. after moving a tag).
-            gh release upload "$TAG" "${ARGS[@]}" --clobber
             gh release edit "$TAG" \
               --title "SwiftMDB ${TAG}" \
               --notes-file "${{ steps.notes.outputs.file }}" \
               $PRERELEASE
           else
-            gh release create "$TAG" "${ARGS[@]}" \
+            gh release create "$TAG" \
               --verify-tag \
               --title "SwiftMDB ${TAG}" \
               --notes-file "${{ steps.notes.outputs.file }}" \
@@ -214,6 +237,8 @@ jobs:
         run: |
           {
             echo "### Released \`${GITHUB_REF_NAME}\`"
+            echo ""
+            echo "Binary: ${BINARY_URL}"
             echo ""
             echo "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
           } >> "$GITHUB_STEP_SUMMARY"

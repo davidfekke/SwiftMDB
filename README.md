@@ -4,16 +4,17 @@ A Swift wrapper around [`libmdb`](https://github.com/mdbtools/mdbtools), the cor
 library of **MDB Tools**, for reading Microsoft Access databases (`.mdb`,
 Jet 3 and Jet 4) on macOS.
 
-The C library ships inside the package as `Frameworks/MDB.xcframework`, so
-consumers do not need Homebrew, `pkg-config`, or a separate mdbtools install.
+The C library is delivered as a pinned binary target that SwiftPM downloads from
+the GitHub release, so consumers do not need Homebrew, `pkg-config`, or a
+separate mdbtools install. Nothing is built from C sources on their machine.
 
 ## Requirements
 
 - macOS 13 or later
 - Apple silicon (`arm64`) or Intel (`x86_64`)
 
-The bundled XCFramework contains a universal `macos-arm64_x86_64` slice built
-with a macOS 13 deployment target. See
+The binary target is a universal `macos-arm64_x86_64` XCFramework built with a
+macOS 13 deployment target. See
 [Rebuilding the XCFramework](#rebuilding-the-xcframework) to rebuild it.
 
 ## Installation
@@ -113,6 +114,22 @@ By default both `arm64` and `x86_64` are built and merged into one universal
 slice. Set `MDB_ARCHS="arm64"` (or `"x86_64"`) to build a single architecture, or set
 `MACOSX_DEPLOYMENT_TARGET` to change the minimum macOS version. Building the
 `x86_64` objects on Apple silicon requires Rosetta 2.
+
+The XCFramework is **not** committed. It is attached to a GitHub release, and
+`Package.swift` references it by URL plus checksum. The
+[`Native Artifact`](.github/workflows/native-artifact.yml) workflow rebuilds it on
+a macOS runner and prints the checksum; alternatively, build locally:
+
+```sh
+ditto -c -k --sequesterRsrc --keepParent Frameworks/MDB.xcframework dist/MDB.xcframework.zip
+swift package compute-checksum dist/MDB.xcframework.zip
+gh release upload <tag> dist/MDB.xcframework.zip --clobber
+```
+
+Then point `.binaryTarget(url:checksum:)` in `Package.swift` at that release,
+paste in the new checksum, and push the tag. The Release workflow downloads the
+asset and fails if the checksum does not match, because a mismatch would break
+every consumer.
 
 ## Testing
 

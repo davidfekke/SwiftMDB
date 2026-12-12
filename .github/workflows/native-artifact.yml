@@ -1,0 +1,123 @@
+name: Native Artifact
+
+# Rebuilds Frameworks/MDB.xcframework from source on a macOS runner and uploads
+# it as MDB.xcframework.zip. The repository does not track the binary, so run
+# this when mdbtools, glib, pcre2, or the build script changes.
+#
+# The output checksum must be pasted into `.binaryTarget(url:checksum:)` in
+# Package.swift, and the URL must point at the release that holds the archive.
+# Then push the tag so the Release workflow verifies the pin.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: >-
+          Release tag to upload the archive to. Leave empty to only upload a
+          workflow artifact.
+        required: false
+        type: string
+      attach_asset:
+        description: >-
+          Upload MDB.xcframework.zip to the release as well as the workflow
+          artifact. Leave off to build and inspect first.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: native-artifact
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build XCFramework
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          for tool in cmake ninja pkg-config; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              brew install "$tool"
+            fi
+          done
+          python3 -m venv .venv
+          .venv/bin/pip install --quiet --upgrade pip meson
+          .venv/bin/meson --version
+
+      - name: Ensure Rosetta 2 (needed for the x86_64 objects)
+        run: |
+          if /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            echo "Rosetta available"
+          else
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Build the XCFramework
+        run: PATH="$PWD/.venv/bin:$PATH" ./scripts/build-xcframework.sh
+
+      - name: Package and checksum
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            Frameworks/MDB.xcframework dist/MDB.xcframework.zip
+          CHECKSUM="$(swift package compute-checksum dist/MDB.xcframework.zip)"
+          printf '%s  MDB.xcframework.zip\n' "$CHECKSUM" \
+            > dist/MDB.xcframework.zip.sha256
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+          unzip -l dist/MDB.xcframework.zip | head -n5
+          {
+            echo "### XCFramework checksum"
+            echo ""
+            echo '```'
+            echo "$CHECKSUM"
+            echo '```'
+            echo ""
+            echo "Paste into Package.swift:"
+            echo ""
+            echo '```swift'
+            echo ".binaryTarget("
+            echo '    name: "MDB",'
+            echo '    url: "https://github.com/'"${GITHUB_REPOSITORY}"'/releases/download/<tag>/MDB.xcframework.zip",'
+            echo '    checksum: "'"$CHECKSUM"'"'
+            echo ")"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MDB.xcframework-${{ github.run_number }}
+          path: |
+            dist/MDB.xcframework.zip
+            dist/MDB.xcframework.zip.sha256
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: ${{ inputs.attach_asset && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          # A release must exist before assets can be attached; create a draft
+          # so nothing is published until the Release workflow runs.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "SwiftMDB ${TAG}" \
+              --notes "Draft: native artifact attached by the Native Artifact workflow."
+          fi
+          gh release upload "$TAG" \
+            dist/MDB.xcframework.zip dist/MDB.xcframework.zip.sha256 --clobber
+          echo "Uploaded to https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            >> "$GITHUB_STEP_SUMMARY"

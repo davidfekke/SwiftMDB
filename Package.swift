@@ -16,7 +16,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "MDB",
-            path: "Frameworks/MDB.xcframework"
+            url: "https://github.com/davidfekke/SwiftMDB/releases/download/1.0.0/MDB.xcframework.zip",
+            checksum: "b34aeb1725dc3e14ba82c602735dc013b2014a7876408d61d7e2766dce309786"
         ),
         .target(
             name: "SwiftMDB",
