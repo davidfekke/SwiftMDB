@@ -1,0 +1,4 @@
+.build/
+.venv/
+Tests/Fixtures/*.mdb
+.DS_Store
