@@ -160,7 +160,7 @@ done
 echo "==> Staging public headers"
 HEADERS="$WORK/Headers"
 mkdir -p "$HEADERS"
-cp "mdbtools-${MDBTOOLS_VERSION}/include/mdbtools.h" "$HEADERS/"
+cp "$WORK/$FIRST_ARCH/mdbtools-${MDBTOOLS_VERSION}/include/mdbtools.h" "$HEADERS/"
 cp "$WORK/$FIRST_ARCH/prefix/include/glib-2.0/glib.h" "$HEADERS/"
 cp -R "$WORK/$FIRST_ARCH/prefix/include/glib-2.0/glib" "$HEADERS/"
 cp "$WORK/$FIRST_ARCH/prefix/lib/glib-2.0/include/glibconfig.h" "$HEADERS/"
@@ -175,12 +175,25 @@ module MDB [system] {
 }
 EOF
 
-create_args=()
+echo "==> Creating universal archive"
+UNIVERSAL="$WORK/universal"
+mkdir -p "$UNIVERSAL"
+ARCH_LIBS=()
 for ARCH in $ARCHS; do
-    create_args+=(-library "$WORK/$ARCH/libMDB.a" -headers "$HEADERS")
+    ARCH_LIBS+=("$WORK/$ARCH/libMDB.a")
 done
 
+if [[ ${#ARCH_LIBS[@]} -eq 1 ]]; then
+    cp "${ARCH_LIBS[0]}" "$UNIVERSAL/libMDB.a"
+else
+    lipo -create "${ARCH_LIBS[@]}" -output "$UNIVERSAL/libMDB.a"
+fi
+lipo -info "$UNIVERSAL/libMDB.a"
+
 echo "==> Creating XCFramework"
-xcodebuild -create-xcframework "${create_args[@]}" -output "$OUTPUT"
+xcodebuild -create-xcframework \
+    -library "$UNIVERSAL/libMDB.a" \
+    -headers "$HEADERS" \
+    -output "$OUTPUT"
 
 echo "==> Done: $OUTPUT"

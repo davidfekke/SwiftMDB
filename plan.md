@@ -1,6 +1,6 @@
 # SwiftMDB — Swift package plan
 
-Status: **v0.1.0 scaffolded and building.** This document records the agreed
+Status: **v1.0.0 released.** This document records the agreed
 design, the decisions behind it, and the work that remains.
 
 `SwiftMDB` wraps `libmdb`, the core library of
@@ -82,8 +82,8 @@ the `link "iconv"` and framework directives.
 
 ## 3. XCFramework design
 
-`Frameworks/MDB.xcframework` contains `macos-arm64` and `macos-x86_64` static
-library slices.
+`Frameworks/MDB.xcframework` contains one universal `macos-arm64_x86_64` static
+library slice.
 
 | Component | Version | License |
 | --- | --- | --- |
@@ -94,7 +94,7 @@ library slices.
 All objects are compiled with:
 
 ```
--mmacosx-version-min=13.0 -arch arm64
+-mmacosx-version-min=13.0 -arch <arm64|x86_64>
 ```
 
 so the framework matches `platforms: [.macOS(.v13)]` without linker warnings.
@@ -106,17 +106,14 @@ release-only build.
 ```
 MDB.xcframework/
 ├── Info.plist
-├── macos-arm64/
-│   ├── libMDB.a          # libmdb + glib + pcre2 + proxy libintl, merged
-│   └── Headers/
-│       ├── mdbtools.h
-│       ├── glib.h
-│       ├── glib/…
-│       ├── glibconfig.h
-│       └── module.modulemap
-└── macos-x86_64/
-    ├── libMDB.a
-    └── Headers/…          # same headers as the arm64 slice
+└── macos-arm64_x86_64/
+    ├── libMDB.a          # fat archive: libmdb + glib + pcre2 + proxy libintl
+    └── Headers/
+        ├── mdbtools.h
+        ├── glib.h
+        ├── glib/…
+        ├── glibconfig.h
+        └── module.modulemap
 ```
 
 `module.modulemap`:
@@ -147,8 +144,9 @@ in `MDB_ARCHS` (default: `arm64 x86_64`):
 4. Configure mdbtools (`--enable-static --disable-shared --disable-man`,
    cross `--host` for the Intel slice) and build only `src/libmdb`.
 5. Merge that architecture's archives with `libtool -static`.
-6. Stage headers once, write the module map, and run
-   `xcodebuild -create-xcframework` with one `-library` entry per slice.
+6. Fat-merge the per-architecture archives with `lipo -create`.
+7. Stage headers, write the module map, and run
+   `xcodebuild -create-xcframework` with one universal `-library` entry.
 
 Rebuild with:
 
@@ -157,7 +155,7 @@ python3 -m venv .venv && .venv/bin/pip install meson
 PATH="$PWD/.venv/bin:$PATH" ./scripts/build-xcframework.sh
 ```
 
-Building the `x86_64` slice on Apple silicon requires Rosetta 2 so the
+Building the `x86_64` objects on Apple silicon requires Rosetta 2 so the
 architecture's build-time helper programs can run.
 
 ---
@@ -276,7 +274,7 @@ the upstream repository does not state a redistribution license.
    for memo/OLE payloads over 16 KiB.
 3. **Fixtures.** Add a permanently redistributable fixture (or generate one) so
    integration tests never skip.
-4. **CI.** Build both slices, run tests and ASan on macOS runners, and verify
+4. **CI.** Build both architectures, run tests and ASan on macOS runners, and verify
    the checked-in XCFramework matches `scripts/build-xcframework.sh`.
 5. **SQL engine (optional, separate product).** Wrap `libmdbsql` if querying is
    needed later.
@@ -288,7 +286,7 @@ the upstream repository does not state a redistribution license.
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | LGPL static linking | Redistribution obligations | Documented in `THIRD_PARTY_NOTICES.md`; keep sources/build script |
-| Intel slice needs Rosetta at build time | Cannot rebuild x86_64 slice on arm64 without Rosetta | Documented; prebuilt slice is committed, so consumers are unaffected |
+| `x86_64` build needs Rosetta | Cannot rebuild the Intel objects on arm64 without Rosetta | Documented; the prebuilt universal slice is committed, so consumers are unaffected |
 | `NULL`/empty conflation | Consumers cannot tell them apart | Documented; typed/raw access is a follow-up |
 | 16 KiB truncation | Large memo/OLE values cut off | Documented; raise bind size in a future release |
 | Upstream ABI/API drift | Rebuild could break the Swift overlay | Versions pinned in the build script; `Clibmdb` surface isolated behind the overlay |

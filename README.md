@@ -12,8 +12,8 @@ consumers do not need Homebrew, `pkg-config`, or a separate mdbtools install.
 - macOS 13 or later
 - Apple silicon (`arm64`) or Intel (`x86_64`)
 
-The bundled XCFramework contains `macos-arm64` and `macos-x86_64` slices, both
-built with a macOS 13 deployment target. See
+The bundled XCFramework contains a universal `macos-arm64_x86_64` slice built
+with a macOS 13 deployment target. See
 [Rebuilding the XCFramework](#rebuilding-the-xcframework) to rebuild it.
 
 ## Installation
@@ -22,7 +22,7 @@ Add the package to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/your-org/SwiftMDB.git", from: "0.1.0")
+    .package(url: "https://github.com/davidfekke/SwiftMDB.git", from: "1.0.0")
 ]
 ```
 
@@ -109,10 +109,10 @@ The script downloads and statically builds:
 with `MACOSX_DEPLOYMENT_TARGET=13.0`, merges the static archives, stages the
 public headers plus a module map, and writes `Frameworks/MDB.xcframework`.
 
-By default both `arm64` and `x86_64` slices are built. Set
-`MDB_ARCHS="arm64"` (or `"x86_64"`) to build a single slice, or set
+By default both `arm64` and `x86_64` are built and merged into one universal
+slice. Set `MDB_ARCHS="arm64"` (or `"x86_64"`) to build a single architecture, or set
 `MACOSX_DEPLOYMENT_TARGET` to change the minimum macOS version. Building the
-Intel slice on Apple silicon requires Rosetta 2.
+`x86_64` objects on Apple silicon requires Rosetta 2.
 
 ## Testing
 
