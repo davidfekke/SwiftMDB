@@ -123,6 +123,19 @@ for ARCH in $ARCHS; do
         -Dc_link_args="$MIN_FLAGS" \
         -Dobjc_link_args="$MIN_FLAGS" \
         -Dobjcpp_link_args="$MIN_FLAGS"
+
+    # GLib probes for functions using the host SDK, ignoring our deployment
+    # target. On an SDK that declares pipe2() (macOS 27+) this defines
+    # HAVE_PIPE2, so g_unix_open_pipe() calls a symbol that does not exist on
+    # macOS 13-26. That leaves an undefined _pipe2 in the archive: linking
+    # fails on older SDKs and dyld fails on older systems. Force the portable
+    # pipe()+fcntl() fallback instead.
+    if grep -q '^#define HAVE_PIPE2 1$' "build-glib-${ARCH}/config.h"; then
+        sed -i '' 's/^#define HAVE_PIPE2 1$/#undef HAVE_PIPE2/' \
+            "build-glib-${ARCH}/config.h"
+        echo "    forced HAVE_PIPE2 off (pipe2 is macOS 27+ only)"
+    fi
+
     meson compile -C "build-glib-${ARCH}"
     meson install -C "build-glib-${ARCH}"
 
@@ -155,6 +168,14 @@ for ARCH in $ARCHS; do
         echo "error: merged archive for ${ARCH} has the wrong architecture" >&2
         exit 1
     }
+
+    # Guard against symbols that postdate the deployment target. pipe2() is the
+    # one GLib can pick up by accident; see the HAVE_PIPE2 handling above.
+    if nm -u "$ARCH_WORK/libMDB.a" 2>/dev/null | grep -qw '_pipe2'; then
+        echo "error: ${ARCH} archive references pipe2 (macOS 27+ only);" \
+             "refusing to ship an artifact that breaks on macOS ${DEPLOYMENT_TARGET}-26" >&2
+        exit 1
+    fi
 done
 
 echo "==> Staging public headers"

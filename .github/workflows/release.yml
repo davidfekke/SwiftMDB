@@ -64,6 +64,14 @@ jobs:
           lipo -info "$LIB" | grep -q 'arm64' \
             || { echo "error: XCFramework is missing the arm64 slice" >&2; exit 1; }
 
+          # Regression guard: pipe2() is macOS 27+ only, but GLib's detection
+          # can pick it up and leave an undefined _pipe2, which breaks linking
+          # on older SDKs and dyld on macOS 13-26.
+          if nm -u "$LIB" 2>/dev/null | grep -qw '_pipe2'; then
+            echo "error: archive references pipe2 (macOS 27+ only)" >&2
+            exit 1
+          fi
+
       - name: Build (release)
         run: swift build -c release
 
