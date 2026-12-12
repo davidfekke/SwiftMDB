@@ -256,8 +256,14 @@ Performed on this machine (Swift 6.4.2, Xcode 27.2, arm64/macOS 26):
   - catalog, column metadata, all 6 rows, and values match mdbtools' output
   - lookup is case-insensitive and repeated iteration works
 - `swift test --sanitize=address` — clean.
-- XCFramework contains only `minos 13.0` objects and links without
-  `linkerSettings`.
+- `swift build --triple x86_64-apple-macosx13.0` — success.
+- `swift test --triple x86_64-apple-macosx13.0` builds the test bundle; SwiftPM's
+  helper cannot load a foreign-arch bundle, so it was run directly:
+  `arch -x86_64 xcrun xctest ...` — 3 tests pass under Rosetta.
+- A C probe linked against the universal XCFramework reads the fixture
+  (`tables=1 rows=6`) as both native arm64 and `arch -x86_64`.
+- XCFramework is one `macos-arm64_x86_64` slice with only `minos 13.0` objects
+  (`otool -arch arm64|x86_64`) and links without `linkerSettings`.
 
 Fixture: `mdbtestdata/DateTestDatabase.mdb` (268 KiB, Jet 4, one table with six
 rows) downloaded by `scripts/fetch-fixtures.sh`. It is not committed because
